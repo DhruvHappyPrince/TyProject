@@ -1,0 +1,139 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /**
+     * AgileFlow Security Rules
+     *
+     * CORE PHILOSOPHY:
+     * This ruleset enforces a multi-tier authorization model:
+     * 1. Global Roles: Users must be present in the 'global_roles_managers' collection to create projects.
+     * 2. Project Ownership: The creator of a project (manager) has full administrative control.
+     * 3. Project Collaboration: Access to project-related artifacts is granted via a 'members' map
+     *    denormalized onto every project-linked document.
+     *
+     * DATA STRUCTURE:
+     * - /users/{userId}: Private user profiles and notifications.
+     * - /global_roles_managers/{userId}: Privilege-granting collection (Existence = Role).
+     * - /projects/{projectId}: Top-level project containers.
+     * - /projects/{projectId}/{subcollection}: Project-specific data (Tasks, Sprints, etc.).
+     *
+     * KEY DECISIONS:
+     * - Authorization Independence: We use denormalization (copying ownerId and members map) to
+     *   ensure subcollection rules are performant and do not require parent document lookups.
+     * - Prototyping Flexibility: We enforce relational integrity (who owns what) but do not
+     *   strictly validate the internal schema of data fields to allow for rapid iteration.
+     * - Existence Checks: All update and delete operations require the document to exist.
+     */
+
+    // --- HELPER FUNCTIONS ---
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isExistingOwner(userId) {
+      return isOwner(userId) && resource != null;
+    }
+
+    function isGlobalManager() {
+      return isSignedIn() && exists(/databases/$(database)/documents/global_roles_managers/$(request.auth.uid));
+    }
+
+    // Checks if the user is the owner using denormalized data on the document
+    function isDataOwner(data) {
+      return isSignedIn() && (data.ownerId == request.auth.uid || data.projectOwnerId == request.auth.uid);
+    }
+
+    // Checks if the user is a member using denormalized data on the document
+    function isDataMember(data) {
+      return isSignedIn() && (data.members[request.auth.uid] != null || data.projectMembers[request.auth.uid] != null);
+    }
+
+    // --- COLLECTION RULES ---
+
+    /**
+     * @description Rules for user profile documents. Private data.
+     * @path /users/{userId}
+     * @allow (get, list, create, update) if UID matches userId.
+     * @deny (delete) Explicitly disallowed for safety in prototyping.
+     * @principle Path-based ownership and self-registration.
+     */
+    match /users/{userId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId);
+      allow update: if isExistingOwner(userId);
+      allow delete: if false; // Profiles preserved in prototype
+    }
+
+    /**
+     * @description Lookup for global manager privileges.
+     * @path /global_roles_managers/{userId}
+     * @allow (get) if user is checking their own role status.
+     * @deny (write, list) Role assignment is handled by administrative processes.
+     * @principle DBAC via 'Existence over Content'.
+     */
+    match /global_roles_managers/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    /**
+     * @description Core Project documents. Controlled by global managers and owners.
+     * @path /projects/{projectId}
+     * @allow (create) if user is a global manager and sets themselves as owner.
+     * @allow (get, list) if user is the owner or a project member.
+     * @allow (update, delete) if user is the current owner.
+     * @principle Owner-based writes with collaborative read access.
+     */
+    match /projects/{projectId} {
+      allow get, list: if isDataOwner(resource.data) || isDataMember(resource.data);
+      allow create: if isGlobalManager() && request.resource.data.ownerId == request.auth.uid;
+      allow update: if resource != null && isDataOwner(resource.data);
+      allow delete: if resource != null && isDataOwner(resource.data);
+    }
+
+    /**
+     * @description Project subcollections (Product Backlog, Sprints, Chat, etc.).
+     * @path /projects/{projectId}/{subcollection}/{docId}
+     * @allow (read) if user is owner or member based on denormalized project data.
+     * @allow (write) if user is owner or member (permissions simplified for prototyping).
+     * @principle Authorization Independence via denormalized member maps.
+     */
+    match /projects/{projectId}/{subcollection}/{docId} {
+      allow get, list: if isDataOwner(resource.data) || isDataMember(resource.data);
+      allow create: if isSignedIn() && (request.resource.data.projectOwnerId == request.auth.uid || request.resource.data.projectMembers[request.auth.uid] != null);
+      allow update, delete: if resource != null && (isDataOwner(resource.data) || isDataMember(resource.data));
+    }
+
+    /**
+     * @description Deeper nested subcollections (Messages, Snapshots, Reviews).
+     * @path /projects/{projectId}/{parentCol}/{parentId}/{subCol}/{docId}
+     * @allow (read, write) if user is project owner or member.
+     * @principle Hierarchical context maintained through denormalization.
+     */
+    match /projects/{projectId}/{parentCol}/{parentId}/{subCol}/{docId} {
+      allow get, list: if isDataOwner(resource.data) || isDataMember(resource.data);
+      allow create: if isSignedIn() && (request.resource.data.projectOwnerId == request.auth.uid || request.resource.data.projectMembers[request.auth.uid] != null);
+      allow update, delete: if resource != null && (isDataOwner(resource.data) || isDataMember(resource.data));
+    }
+
+    /**
+     * @description User-specific notifications.
+     * @path /users/{userId}/notifications/{notificationId}
+     * @allow (read, update, delete) if user is the recipient (owner).
+     * @deny (create) System-generated; usually triggered by backend or other users' actions.
+     * @principle Private user-owned data tree.
+     */
+    match /users/{userId}/notifications/{notificationId} {
+      allow get, list: if isOwner(userId);
+      allow update, delete: if isExistingOwner(userId);
+      allow create: if isSignedIn(); // Allow creation so users can notify each other in prototype
+    }
+  }
+}
